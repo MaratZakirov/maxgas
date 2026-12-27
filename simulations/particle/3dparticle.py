@@ -69,26 +69,41 @@ class Particles:
         self.v[Z_idx, 2] = -self.v[Z_idx, 2]
 
     def find_collided_pairs(self) -> np.ndarray:
+        if self.N == 0:
+            return np.empty((0, 2), dtype=int)
+
         addr = (self.x // self.GRID_SIZE).astype(int)
         addr = addr[:, 0] + 100 * addr[:, 1] + 10000 * addr[:, 2]
 
-        Idx = np.stack([addr, np.arange(self.N)], axis=1)
-        np.random.shuffle(Idx)
-        Idx = Idx[np.argsort(Idx[:, 0])]
-        Mask = (Idx[:-1, 0] - Idx[1:, 0]) == 0
+        # Random permutation of particles inside each sector without Python loops:
+        # sort by (sector address, i.i.d. uniform random key).
+        rkey = np.random.random(self.N)
+        order = np.lexsort((rkey, addr))
+        ks = addr[order]
 
-        # apply Mask which indicates same address
-        ij = np.stack([Idx[:-1, 1], Idx[1:, 1]], axis=1)[Mask]
+        # Local rank of each particle inside its own sector (0, 1, ..., k-1).
+        starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
+        sizes = np.diff(np.r_[starts, self.N])
+        local_rank = np.arange(self.N) - np.repeat(starts, sizes)
 
-        # apply collision probability
-        np.random.shuffle(ij)
-        ij = ij[:int(len(ij) * self.COLLISION_PROBABILITY)]
+        # Disjoint random pairs (0,1), (2,3), ... strictly inside each sector:
+        # a particle belongs to at most one candidate pair per tick.
+        first = np.flatnonzero(local_rank % 2 == 0)
+        first = first[first + 1 < self.N]
+        first = first[ks[first + 1] == ks[first]]
+        a, b = order[first], order[first + 1]
 
-        # check that each pair have right address
+        # Only a fraction P_coll of pairs exchange momentum; masking whole pairs
+        # never creates shared particles between pairs.
+        keep = np.random.random(len(a)) < self.COLLISION_PROBABILITY
+        if np.any(keep):
+            ij = np.stack([a[keep], b[keep]], axis=1).astype(int)
+        else:
+            ij = np.empty((0, 2), dtype=int)
+
+        # check that each pair have right address and no particle repeats
         assert (addr[ij[:, 0]] == addr[ij[:, 1]]).all(), 'Some pair has inconsistent address'
-
-        # it could be done via Mask[1:] - Mask[-1:]
-        ij = ij[~np.isin(ij[:, 0], ij[:, 1])]
+        assert (np.bincount(ij.ravel(), minlength=self.N) <= 1).all(), 'Particle in more than one pair'
 
         E1 = self.get_system_full_energy()
 
