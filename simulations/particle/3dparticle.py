@@ -52,28 +52,78 @@ class Particles:
     def get_system_full_energy(self):
         return self.get_system_potential_energy() + self.get_system_kinetic_energy()
 
+    @staticmethod
+    def _bounce_1d(p, v, a, length, dt):
+        """Точный упругий отскок от стенок 0 и length за шаг dt."""
+        p = np.asarray(p, dtype=np.float64).copy()
+        v = np.asarray(v, dtype=np.float64).copy()
+        rem = np.full_like(p, float(dt))
+        for _ in range(4):
+            active = rem > 1e-7
+            m0 = active & (p <= 0.0) & (v < 0.0)
+            p[m0] = 0.0
+            v[m0] = -v[m0]
+            mL = active & (p >= length) & (v > 0.0)
+            p[mL] = length
+            v[mL] = -v[mL]
+
+            t_hit = np.full_like(p, np.inf)
+            wall_hit = np.zeros_like(p)
+            if abs(a) < 1e-7:
+                nz = np.abs(v) > 1e-9
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    t0 = np.where(nz & (v < 0.0), (0.0 - p) / v, np.inf)
+                    tL = np.where(nz & (v > 0.0), (length - p) / v, np.inf)
+                for t, wall in ((t0, 0.0), (tL, length)):
+                    ok = active & (t > 0.0) & (t <= rem) & (t < t_hit)
+                    t_hit = np.where(ok, t, t_hit)
+                    wall_hit = np.where(ok, wall, wall_hit)
+            else:
+                for wall, positive in ((0.0, False), (length, True)):
+                    D = v * v - 2.0 * a * (p - wall)
+                    valid = active & (D >= 0.0)
+                    sq = np.sqrt(np.maximum(D, 0.0))
+                    for sgn in (-1.0, 1.0):
+                        t = (-v + sgn * sq) / a
+                        v_at = v + a * t
+                        dir_ok = (v_at > 0.0) if positive else (v_at < 0.0)
+                        ok = valid & dir_ok & (t > 0.0) & (t <= rem) & (t < t_hit)
+                        t_hit = np.where(ok, t, t_hit)
+                        wall_hit = np.where(ok, wall, wall_hit)
+
+            hit = active & np.isfinite(t_hit)
+            step = np.where(hit, t_hit, np.where(active, rem, 0.0))
+            p = p + v * step + 0.5 * a * step * step
+            p = np.where(hit, wall_hit, p)
+            v = v + a * step
+            v = np.where(hit, -v, v)
+            rem = np.where(hit, rem - step, 0.0)
+            if not np.any(rem > 1e-7):
+                break
+            rem = np.where(rem > 1e-7, rem, 0.0)
+        p = p + v * rem + 0.5 * a * rem * rem
+        v = v + a * rem
+        return np.clip(p, 0.0, length), v
+
     def step(self) -> None:
-        self.x += self.v*self.dt + 0.5*self.GRAVITY*(self.dt**2)
-        self.v += self.GRAVITY * self.dt
-
-        # Boundary collision checks with walls (elastic bounce):
-        X_idx = np.logical_or(self.x[:, 0] < 0, self.x[:, 0] > self.NX)
-        self.v[X_idx, 0] = -self.v[X_idx, 0]
-
-        # for Y axis
-        Y_idx = np.logical_or(self.x[:, 1] < 0, self.x[:, 1] > self.NY)
-        self.v[Y_idx, 1] = -self.v[Y_idx, 1]
-
-        # for Z axis
-        Z_idx = np.logical_or(self.x[:, 2] < 0, self.x[:, 2] > self.NZ)
-        self.v[Z_idx, 2] = -self.v[Z_idx, 2]
+        for ax, L in enumerate((self.NX, self.NY, self.NZ)):
+            self.x[:, ax], self.v[:, ax] = self._bounce_1d(
+                self.x[:, ax], self.v[:, ax], self.GRAVITY[ax], L, self.dt
+            )
 
     def find_collided_pairs(self) -> np.ndarray:
         if self.N == 0:
             return np.empty((0, 2), dtype=int)
 
-        addr = (self.x // self.GRID_SIZE).astype(int)
-        addr = addr[:, 0] + 100 * addr[:, 1] + 10000 * addr[:, 2]
+        ix = np.clip((self.x[:, 0] // self.GRID_SIZE).astype(int), 0,
+                     int(self.NX // self.GRID_SIZE) + 2)
+        iy = np.clip((self.x[:, 1] // self.GRID_SIZE).astype(int), 0,
+                     int(self.NY // self.GRID_SIZE) + 2)
+        iz = np.clip((self.x[:, 2] // self.GRID_SIZE).astype(int), 0,
+                     int(self.NZ // self.GRID_SIZE) + 2)
+        nx = int(self.NX // self.GRID_SIZE) + 3
+        ny = int(self.NY // self.GRID_SIZE) + 3
+        addr = ix + nx * (iy + ny * iz)
 
         # Random permutation of particles inside each sector without Python loops:
         # sort by (sector address, i.i.d. uniform random key).
