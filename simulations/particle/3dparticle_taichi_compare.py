@@ -1,18 +1,19 @@
 """Быстрый Taichi-аналог `3dparticle.py` с тем же протоколом и графиками.
 
 Настройки, порядок тактов, окна усреднения и оба графика полностью повторяют
-`3dparticle.py`: N=1000, коробка 400^3, STEPS=2100, EQU_STEPS=400,
-detailed_steps, 10 тактов на кадр (1 в детальных окнах), 3D-анимация
-и итоговый scatter `E_k(h)` с averaged по пяти высотным слоям.
+`3dparticle.py`: N=1000, коробка 400^3, EQU_STEPS=60000,
+STEPS=EQU_STEPS+80000, STATS_STRIDE=10 (статистика каждый 10-й такт),
+1000 тактов на кадр (1 в детальных окнах), 3D-анимация и итоговый scatter
+`E_k(h)` с осреднением по пяти высотным слоям.
 
-Чтобы GPU действительно ускорял при N=1000, такты одного кадра выполняются
-одним Taichi compute graph без обращений к хосту: `collided` и буфер
-записей `(z, E_k, collided)` живут на устройстве, на хост выгружаются
-только координаты кадра и накопленные строки `data`.
+Чтобы GPU действительно ускорял при N=1000, такты выполняются блоками
+по 100 в одном Taichi compute graph: `collided` и буфер записей
+`(z, E_k, collided)` живут на устройстве, на хост выгружаются только
+каждый 10-й снимок и координаты кадра для 3D-scatter.
 
 Запуск:
     python simulations/particle/3dparticle_taichi_compare.py
-    python simulations/particle/3dparticle_taichi_compare.py --bench --steps 21000
+    python simulations/particle/3dparticle_taichi_compare.py --bench --steps 10000
     python simulations/particle/3dparticle_taichi_compare.py --slow --bench --steps 300
 
 Ограничения: поля Taichi float32 (в `3dparticle.py` — float64), разбиение пар
@@ -40,10 +41,12 @@ N = 1000
 NX, NY, NZ = 400, 400, 400
 
 step_num = 0
-STEPS = 2100
 # steps need system to reach equlibrium state
-EQU_STEPS = 400
-detailed_steps = set(range(100)) | set(range(500, 550)) | set(range(2000, 2100))
+EQU_STEPS = 500000
+STEPS = EQU_STEPS + 200000
+STATS_STRIDE = 2  # писать статистику каждый 10-й такт
+SUBSTEPS_PER_FRAME = 1000
+detailed_steps = set(range(100)) | set(range(EQU_STEPS, EQU_STEPS + 50))
 
 # Data for further analysis
 data = []
@@ -258,7 +261,11 @@ def k_record(frame_buf: ti.template(), slot: ti.i32,
 
 # ── Класс Particles: интерфейс 3dparticle.py + быстрый кадр на CGraph ──
 
-MAX_SUBSTEPS_PER_FRAME = 10
+# Один compute graph считает BLOCK_SUBSTEPS тактов и пишет до
+# BLOCK_SUBSTEPS // STATS_STRIDE снимков в компактный буфер на устройстве.
+BLOCK_SUBSTEPS = 100
+MAX_SUBSTEPS_PER_FRAME = SUBSTEPS_PER_FRAME
+MAX_RECORDS_PER_BLOCK = BLOCK_SUBSTEPS // STATS_STRIDE
 
 
 class Particles:
@@ -296,7 +303,7 @@ class Particles:
         self.n_pairs = ti.field(ti.i32, 1)
         self.overflow = ti.field(ti.i32, 1)
         self.collided_dev = ti.field(ti.i32, N)
-        self.frame_buf = ti.field(ti.f32, shape=(MAX_SUBSTEPS_PER_FRAME, N, 3))
+        self.frame_buf = ti.field(ti.f32, shape=(MAX_RECORDS_PER_BLOCK, N, 3))
 
         # Порядок вызовов np.random совпадает с 3dparticle.py: при одном
         # np.random.seed начальное облако, скорости и массы идентичны.
@@ -405,9 +412,22 @@ class Particles:
                   self.n_pairs, self.collided_dev)
         self._tick += 1
 
-    # ── Быстрый путь: один кадр = один compute graph, один синтез на хост ──
+    # ── Быстрый путь: блок тактов = один compute graph ──
 
-    def _build_frame_graph(self, n_sub: int, start_rec: int):
+    def _tick_on_device(self) -> None:
+        """Один такт на устройстве без копирования на хост."""
+        k_clear_collided(self.collided_dev)
+        k_move(self._x, self._v, *self._move_args())
+        k_prepare(self.cell_cnt, self.active, self.ctrl, self.n_pairs)
+        k_bin(self._x, self.cell_cnt, self.members, self.active, self.ctrl,
+              self.overflow, self.GRID_SIZE, self.nx, self.ny, self.nz, self.c_max)
+        k_pairs(self.cell_cnt, self.members, self.active, self.ctrl,
+                self.pair_a, self.pair_b, self.n_pairs, self.c_max,
+                self.COLLISION_PROBABILITY)
+        k_collide(self._x, self._v, self._m, self.pair_a, self.pair_b,
+                  self.n_pairs, self.collided_dev)
+
+    def _build_block_graph(self, phase: int, record: bool):
         x, v, m = self._x, self._v, self._m
         cell_cnt, members, active = self.cell_cnt, self.members, self.active
         ctrl, pair_a, pair_b, n_pairs = self.ctrl, self.pair_a, self.pair_b, self.n_pairs
@@ -451,60 +471,64 @@ class Particles:
                     frame_buf[slot, i, 2] = collided[i]
             return g_rec
 
-        rec_kernels = [make_rec(slot) for slot in range(start_rec, n_sub)]
+        rec_kernels = [make_rec(slot) for slot in range(MAX_RECORDS_PER_BLOCK)] if record else []
         gb = ti.graph.GraphBuilder()
-        for k in range(n_sub):
+        rec_idx = 0
+        for k in range(BLOCK_SUBSTEPS):
             gb.dispatch(g_clear)
             gb.dispatch(g_move)
             gb.dispatch(g_prepare)
             gb.dispatch(g_bin)
             gb.dispatch(g_pairs)
             gb.dispatch(g_collide)
-            if k >= start_rec:
-                gb.dispatch(rec_kernels[k - start_rec])
+            if record and (phase + k) % STATS_STRIDE == 0:
+                gb.dispatch(rec_kernels[rec_idx])
+                rec_idx += 1
         return gb.compile()
 
-    def run_frame(self, n_sub: int, start_rec: int) -> List[np.ndarray]:
-        """Выполнить n_sub тактов кадра; вернуть записанные строки `data`.
+    def run_frame(self, n_sub: int, start_step: int, record: bool = True) -> List[np.ndarray]:
+        """Выполнить n_sub тактов начиная с start_step; вернуть снимки `data`.
 
-        `start_rec` — число первых тактов кадра, которые НЕ записываются
-        (условие `step_num > EQU_STEPS` из исходного update()).
+        Условие записи дословно повторяет `3dparticle.py`:
+        `step_num > EQU_STEPS and step_num % STATS_STRIDE == 0`.
         """
         assert 0 <= n_sub <= MAX_SUBSTEPS_PER_FRAME
-        start_rec = max(0, min(n_sub, start_rec))
-        key = (n_sub, start_rec)
-        if key not in self._graph_cache:
-            try:
-                self._graph_cache[key] = self._build_frame_graph(n_sub, start_rec)
-            except Exception as exc:
-                print(f'[Taichi-compare] ⚠️ CGraph недоступен ({exc}), fallback на цикл ядер')
-                self._graph_cache['disabled'] = True
         self._tick += n_sub
-        if self._graph_cache.get('disabled'):
-            for k in range(n_sub):
-                k_clear_collided(self.collided_dev)
-                k_move(self._x, self._v, *self._move_args())
-                k_prepare(self.cell_cnt, self.active, self.ctrl, self.n_pairs)
-                k_bin(self._x, self.cell_cnt, self.members, self.active, self.ctrl,
-                      self.overflow, self.GRID_SIZE, self.nx, self.ny, self.nz, self.c_max)
-                k_pairs(self.cell_cnt, self.members, self.active, self.ctrl,
-                        self.pair_a, self.pair_b, self.n_pairs, self.c_max,
-                        self.COLLISION_PROBABILITY)
-                k_collide(self._x, self._v, self._m, self.pair_a, self.pair_b,
-                          self.n_pairs, self.collided_dev)
-                if k >= start_rec:
-                    k_record(self.frame_buf, k, self._x, self._v, self._m, self.collided_dev)
-            ti.sync()
-        else:
-            self._graph_cache[key].run({})
-            ti.sync()
-
-        n_rec = n_sub - start_rec
-        if n_rec == 0:
-            return []
-        buf = self.frame_buf.to_numpy()[:n_rec].astype(np.float64)
-        return [np.stack([blk[:, 0], blk[:, 1], blk[:, 2] > 0.5], axis=1) for blk in buf]
-
+        out = []
+        s = start_step
+        end = start_step + n_sub
+        while s < end:
+            take = min(BLOCK_SUBSTEPS, end - s)
+            rec_set = [k for k in range(take)
+                       if record and s + k > EQU_STEPS and (s + k) % STATS_STRIDE == 0]
+            use_graph = (take == BLOCK_SUBSTEPS
+                         and len(rec_set) in (0, MAX_RECORDS_PER_BLOCK)
+                         and not self._graph_cache.get('disabled'))
+            if use_graph:
+                key = (s % STATS_STRIDE, bool(rec_set))
+                if key not in self._graph_cache:
+                    try:
+                        self._graph_cache[key] = self._build_block_graph(key[0], key[1])
+                    except Exception as exc:
+                        print(f'[Taichi-compare] ⚠️ CGraph недоступен ({exc}), fallback на цикл ядер')
+                        self._graph_cache['disabled'] = True
+                if not self._graph_cache.get('disabled'):
+                    self._graph_cache[key].run({})
+                    if rec_set:
+                        ti.sync()
+                        out.extend([blk.copy() for blk in self.frame_buf.to_numpy()])
+                    s += take
+                    continue
+            idx = 0
+            for k in range(take):
+                self._tick_on_device()
+                if k in rec_set:
+                    k_record(self.frame_buf, idx, self._x, self._v, self._m, self.collided_dev)
+                    ti.sync()
+                    out.append(self.frame_buf.to_numpy()[idx].copy())
+                    idx += 1
+            s += take
+        return out
 
 def run_bench(steps: int, equ_steps: int, slow: bool) -> None:
     """Тот же цикл тактов без GUI — для замера скорости и дрейфа энергии."""
@@ -524,8 +548,8 @@ def run_bench(steps: int, equ_steps: int, slow: bool) -> None:
         t0 = time.perf_counter()
         done = 0
         while done < steps:
-            n_sub = min(MAX_SUBSTEPS_PER_FRAME, steps - done)
-            gas.run_frame(n_sub, n_sub)  # запись data не требуется
+            n_sub = min(BLOCK_SUBSTEPS, steps - done)
+            gas.run_frame(n_sub, done, record=False)  # запись data не требуется
             done += n_sub
         ti.sync()
         elapsed = time.perf_counter() - t0
@@ -550,7 +574,7 @@ def main() -> None:
         run_bench(args.steps, args.equ_steps, args.slow)
         return
 
-    global scatter, gas, step_num, anim
+    global scatter, gas, step_num, anim, data
     fig = plt.figure()
     ax = fig.add_subplot(111, projection='3d')
     ax.set_aspect('equal')
@@ -573,7 +597,7 @@ def main() -> None:
         ax.set_aspect('equal')
         fig.canvas.manager.set_window_title(f'Step num: {step_num}')
 
-        n_sub = 10 - 9 * int(step_num in detailed_steps)
+        n_sub = SUBSTEPS_PER_FRAME - (SUBSTEPS_PER_FRAME - 1) * int(step_num in detailed_steps)
         if args.slow:
             for i in range(n_sub):
                 gas.step()
@@ -583,12 +607,11 @@ def main() -> None:
                 gas.collided[collided_pairs[:, 0]] = True
                 gas.collided[collided_pairs[:, 1]] = True
                 # set some data for analysis
-                if step_num > EQU_STEPS:
-                    data.append(np.stack([gas.x[:, 2], np.sum(gas.m*(gas.v ** 2) / 2, axis=1), gas.collided], axis=1))
+                if step_num > EQU_STEPS and step_num % STATS_STRIDE == 0:
+                    data.append(np.stack([gas.x[:, 2], np.sum(gas.m*(gas.v ** 2) / 2, axis=1), gas.collided], axis=1).astype(np.float32))
                 step_num += 1
         else:
-            start_rec = max(0, EQU_STEPS + 1 - step_num)
-            data.extend(gas.run_frame(n_sub, start_rec))
+            data.extend(gas.run_frame(n_sub, step_num))
             step_num += n_sub
 
         if step_num > STEPS:
