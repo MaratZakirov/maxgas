@@ -15,10 +15,10 @@ NX, NY, NZ = 400, 400, 400
 
 # Parameters
 step_num = 0
-STEPS = 2100
 # steps need system to reach equlibrium state
-EQU_STEPS = 400
-detailed_steps = set(range(100)) | set(range(500, 550)) | set(range(2000, 2100))
+EQU_STEPS = 60000
+STEPS     = EQU_STEPS + 20000
+detailed_steps = set(range(100)) | set(range(EQU_STEPS, EQU_STEPS + 50))
 
 # Data for further analysis
 data = []
@@ -194,7 +194,7 @@ def update(frame):
     ax.set_aspect('equal')
     fig.canvas.manager.set_window_title(f'Step num: {step_num}')
 
-    for i in range(10 - 9*int(step_num in detailed_steps)):
+    for i in range(50 - 49*int(step_num in detailed_steps)):
         gas.step()
         gas.collided[:] = False
         collided_pairs = gas.find_collided_pairs()
@@ -204,7 +204,7 @@ def update(frame):
 
         # set some data for analysis
         if step_num > EQU_STEPS:
-            data.append(np.stack([gas.x[:, 2], np.sum(gas.m*(gas.v ** 2) / 2, axis=1), gas.collided], axis=1))
+            data.append(np.stack([gas.x[:, 2], np.sum(gas.m*(gas.v ** 2) / 2, axis=1), gas.collided], axis=1).astype(np.float32))
 
         step_num += 1
 
