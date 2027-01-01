@@ -1,15 +1,16 @@
 """Быстрый Taichi-аналог `3dparticle.py` с тем же протоколом и графиками.
 
 Настройки, порядок тактов, окна усреднения и оба графика полностью повторяют
-`3dparticle.py`: N=1000, коробка 400^3, EQU_STEPS=60000,
-STEPS=EQU_STEPS+80000, STATS_STRIDE=10 (статистика каждый 10-й такт),
-1000 тактов на кадр (1 в детальных окнах), 3D-анимация и итоговый scatter
-`E_k(h)` с осреднением по пяти высотным слоям.
+`3dparticle.py`: N=1000, коробка 400^3, 1000 тактов на кадр
+(1 в детальных окнах), 3D-анимация и итоговый scatter `E_k(h)` с осреднением
+по пяти высотным слоям. В статистику пишутся `(высота, энергия)` в `float16`
+и флаг `collided` упакованным битом на каждом такте окна; номер такта
+восстанавливается из метаданных блока `(step_start, stride)`.
 
 Чтобы GPU действительно ускорял при N=1000, такты выполняются блоками
-по 100 в одном Taichi compute graph: `collided` и буфер записей
-`(z, E_k, collided)` живут на устройстве, на хост выгружаются только
-каждый 10-й снимок и координаты кадра для 3D-scatter.
+по 100 в одном Taichi compute graph: `collided` и буферы записей
+`(z, E_k)` / `collided` живут на устройстве, на хост выгружается
+весь блок за одну операцию.
 
 Запуск:
     python simulations/particle/3dparticle_taichi_compare.py
@@ -44,18 +45,93 @@ step_num = 0
 # steps need system to reach equlibrium state
 EQU_STEPS = 500000
 STEPS = EQU_STEPS + 200000
-STATS_STRIDE = 2  # писать статистику каждый 10-й такт
 SUBSTEPS_PER_FRAME = 1000
 detailed_steps = set(range(100)) | set(range(EQU_STEPS, EQU_STEPS + 50))
 
-# Data for further analysis
-data = []
 
 try:
     ti.init(arch=ti.metal, log_level='warn')
 except Exception as exc:
     print(f'[Taichi-compare] ⚠️ Metal недоступен ({exc}), переход на CPU')
     ti.init(arch=ti.cpu, log_level='warn')
+
+
+class _Stats:
+    """Компактная статистика: (z, E_k) fp16 + битовый collided + шаг в метаданных блока."""
+
+    def __init__(self, n_particles: int) -> None:
+        self.n_particles = int(n_particles)
+        self._blocks: list[tuple[np.ndarray, np.ndarray, int, int]] = []
+
+    def add(self, rows: np.ndarray, collided: np.ndarray, step_start: int, stride: int = 1) -> None:
+        self._blocks.append((
+            np.ascontiguousarray(rows, dtype=np.float16),
+            np.packbits(np.asarray(collided, dtype=np.uint8)),
+            int(step_start), int(stride),
+        ))
+
+    @property
+    def n_rows(self) -> int:
+        return sum(len(b[0]) for b in self._blocks)
+
+    def step_array(self) -> np.ndarray:
+        out = np.empty(self.n_rows, dtype=np.int32)
+        pos = 0
+        for rows, _, start, stride in self._blocks:
+            n = len(rows)
+            out[pos:pos + n] = start + (np.arange(n, dtype=np.int32) // self.n_particles) * stride
+            pos += n
+        return out
+
+    def height_range(self, q_low: float = 0.05, q_high: float = 0.95) -> tuple[float, float]:
+        h, _, _ = self.scatter_sample(200_000)
+        return float(np.quantile(h, q_low)), float(np.quantile(h, q_high))
+
+    def layer_means(self, levels: np.ndarray) -> np.ndarray:
+        n_layers = len(levels) - 1
+        sums = np.zeros(n_layers, dtype=np.float64)
+        cnts = np.zeros(n_layers, dtype=np.int64)
+        chunk_size = 1_000_000
+        for rows, _, _, _ in self._blocks:
+            for lo in range(0, len(rows), chunk_size):
+                chunk = rows[lo:lo + chunk_size]
+                h = chunk[:, 0].astype(np.float64)
+                ek = chunk[:, 1].astype(np.float64)
+                idx = np.searchsorted(levels, h, side="right") - 1
+                ok = (idx >= 0) & (idx < n_layers)
+                sums += np.bincount(idx[ok], weights=ek[ok], minlength=n_layers)
+                cnts += np.bincount(idx[ok], minlength=n_layers)
+        return np.divide(sums, cnts, out=np.zeros(n_layers, dtype=np.float64), where=cnts > 0)
+
+    def collided_fraction(self) -> float:
+        total = hits = 0
+        for rows, bits, _, _ in self._blocks:
+            total += len(rows)
+            hits += int(np.unpackbits(bits, count=len(rows)).sum())
+        return hits / max(total, 1)
+
+    def scatter_sample(self, max_points: int = 200_000):
+        total = self.n_rows
+        if total == 0:
+            e = np.empty(0, dtype=np.float64)
+            return e, e.copy(), np.empty(0, dtype=bool)
+        stride = max(1, total // max_points)
+        want = np.arange(0, total, stride)
+        hs, eks, clds = [], [], []
+        pos = 0
+        for rows, bits, _, _ in self._blocks:
+            n = len(rows)
+            local = want[(want >= pos) & (want < pos + n)] - pos
+            if len(local):
+                hs.append(rows[local, 0].astype(np.float64))
+                eks.append(rows[local, 1].astype(np.float64))
+                clds.append(np.unpackbits(bits, count=n)[local].astype(bool))
+            pos += n
+        return np.concatenate(hs), np.concatenate(eks), np.concatenate(clds)
+
+
+# Data for further analysis
+data = _Stats(N)
 
 
 # ── Ядра Taichi: та же физика, что в 3dparticle.py / 3dparticle_taichi.py ──
@@ -250,22 +326,24 @@ def k_clear_collided(collided: ti.template()):
 
 
 @ti.kernel
-def k_record(frame_buf: ti.template(), slot: ti.i32,
+def k_record(frame_buf: ti.template(), coll_buf: ti.template(), slot: ti.i32,
              x: ti.template(), v: ti.template(), m: ti.template(),
              collided: ti.template()):
     for i in x:
-        frame_buf[slot, i, 0] = x[i].z
-        frame_buf[slot, i, 1] = 0.5 * m[i] * (v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z)
-        frame_buf[slot, i, 2] = collided[i]
+        # Понижение точности здесь осознанное: буфер статистики, не физика.
+        frame_buf[slot, i, 0] = ti.cast(x[i].z, ti.f16)
+        frame_buf[slot, i, 1] = ti.cast(
+            0.5 * m[i] * (v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z), ti.f16)
+        coll_buf[slot, i] = ti.cast(collided[i], ti.i8)
 
 
 # ── Класс Particles: интерфейс 3dparticle.py + быстрый кадр на CGraph ──
 
-# Один compute graph считает BLOCK_SUBSTEPS тактов и пишет до
-# BLOCK_SUBSTEPS // STATS_STRIDE снимков в компактный буфер на устройстве.
+# Один compute graph считает BLOCK_SUBSTEPS тактов и пишет все снимки
+# (z, E_k в fp16 и флаг collided) в компактный буфер на устройстве.
 BLOCK_SUBSTEPS = 100
 MAX_SUBSTEPS_PER_FRAME = SUBSTEPS_PER_FRAME
-MAX_RECORDS_PER_BLOCK = BLOCK_SUBSTEPS // STATS_STRIDE
+MAX_RECORDS_PER_BLOCK = BLOCK_SUBSTEPS
 
 
 class Particles:
@@ -303,7 +381,8 @@ class Particles:
         self.n_pairs = ti.field(ti.i32, 1)
         self.overflow = ti.field(ti.i32, 1)
         self.collided_dev = ti.field(ti.i32, N)
-        self.frame_buf = ti.field(ti.f32, shape=(MAX_RECORDS_PER_BLOCK, N, 3))
+        self.frame_buf = ti.field(ti.f16, shape=(MAX_RECORDS_PER_BLOCK, N, 2))
+        self.coll_buf = ti.field(ti.i8, shape=(MAX_RECORDS_PER_BLOCK, N))
 
         # Порядок вызовов np.random совпадает с 3dparticle.py: при одном
         # np.random.seed начальное облако, скорости и массы идентичны.
@@ -427,11 +506,12 @@ class Particles:
         k_collide(self._x, self._v, self._m, self.pair_a, self.pair_b,
                   self.n_pairs, self.collided_dev)
 
-    def _build_block_graph(self, phase: int, record: bool):
+    def _build_block_graph(self, record: bool):
         x, v, m = self._x, self._v, self._m
         cell_cnt, members, active = self.cell_cnt, self.members, self.active
         ctrl, pair_a, pair_b, n_pairs = self.ctrl, self.pair_a, self.pair_b, self.n_pairs
-        overflow, collided, frame_buf = self.overflow, self.collided_dev, self.frame_buf
+        overflow, collided = self.overflow, self.collided_dev
+        frame_buf, coll_buf = self.frame_buf, self.coll_buf
         gx, gy, gz, dt, lx, ly, lz = self._move_args()
         a, nx, ny, nz, c_max = self.GRID_SIZE, self.nx, self.ny, self.nz, self.c_max
         p_coll = self.COLLISION_PROBABILITY
@@ -461,19 +541,20 @@ class Particles:
             for i in collided:
                 collided[i] = 0
 
-        def make_rec(slot: int):
-            @ti.kernel
-            def g_rec():
-                for i in x:
-                    frame_buf[slot, i, 0] = x[i].z
-                    frame_buf[slot, i, 1] = 0.5 * m[i] * (
-                        v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z)
-                    frame_buf[slot, i, 2] = collided[i]
-            return g_rec
+        @ti.kernel
+        def g_rec(slot: ti.i32):
+            for i in x:
+                frame_buf[slot, i, 0] = ti.cast(x[i].z, ti.f16)
+                frame_buf[slot, i, 1] = ti.cast(
+                    0.5 * m[i] * (v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z), ti.f16)
+                coll_buf[slot, i] = ti.cast(collided[i], ti.i8)
 
-        rec_kernels = [make_rec(slot) for slot in range(MAX_RECORDS_PER_BLOCK)] if record else []
         gb = ti.graph.GraphBuilder()
-        rec_idx = 0
+        rec_args = {}
+        if record:
+            for k in range(BLOCK_SUBSTEPS):
+                name = f'slot_{k}'
+                rec_args[name] = ti.graph.Arg(ti.graph.ArgKind.SCALAR, name, ti.i32)
         for k in range(BLOCK_SUBSTEPS):
             gb.dispatch(g_clear)
             gb.dispatch(g_move)
@@ -481,16 +562,16 @@ class Particles:
             gb.dispatch(g_bin)
             gb.dispatch(g_pairs)
             gb.dispatch(g_collide)
-            if record and (phase + k) % STATS_STRIDE == 0:
-                gb.dispatch(rec_kernels[rec_idx])
-                rec_idx += 1
-        return gb.compile()
+            if record:
+                gb.dispatch(g_rec, rec_args[f'slot_{k}'])
+        return gb.compile(), rec_args
 
-    def run_frame(self, n_sub: int, start_step: int, record: bool = True) -> List[np.ndarray]:
+    def run_frame(self, n_sub: int, start_step: int, record: bool = True) -> list[tuple]:
         """Выполнить n_sub тактов начиная с start_step; вернуть снимки `data`.
 
-        Условие записи дословно повторяет `3dparticle.py`:
-        `step_num > EQU_STEPS and step_num % STATS_STRIDE == 0`.
+        Записываются все такты после `EQU_STEPS`: `(z, E_k)` в `float16`
+        и флаг `collided` отдельным массивом; возвращаются блоки
+        `(rows, collided, step_start, stride)`.
         """
         assert 0 <= n_sub <= MAX_SUBSTEPS_PER_FRAME
         self._tick += n_sub
@@ -499,34 +580,45 @@ class Particles:
         end = start_step + n_sub
         while s < end:
             take = min(BLOCK_SUBSTEPS, end - s)
-            rec_set = [k for k in range(take)
-                       if record and s + k > EQU_STEPS and (s + k) % STATS_STRIDE == 0]
+            rec_set = [k for k in range(take) if record and s + k > EQU_STEPS]
             use_graph = (take == BLOCK_SUBSTEPS
                          and len(rec_set) in (0, MAX_RECORDS_PER_BLOCK)
                          and not self._graph_cache.get('disabled'))
             if use_graph:
-                key = (s % STATS_STRIDE, bool(rec_set))
+                key = bool(rec_set)
                 if key not in self._graph_cache:
                     try:
-                        self._graph_cache[key] = self._build_block_graph(key[0], key[1])
+                        self._graph_cache[key] = self._build_block_graph(key)
                     except Exception as exc:
                         print(f'[Taichi-compare] ⚠️ CGraph недоступен ({exc}), fallback на цикл ядер')
                         self._graph_cache['disabled'] = True
                 if not self._graph_cache.get('disabled'):
-                    self._graph_cache[key].run({})
+                    graph, rec_args = self._graph_cache[key]
+                    graph.run({f'slot_{k}': k for k in range(take)} if rec_args else {})
                     if rec_set:
                         ti.sync()
-                        out.extend([blk.copy() for blk in self.frame_buf.to_numpy()])
+                        rows = np.empty((take, self.N, 2), dtype=np.float16)
+                        rows[:] = self.frame_buf.to_numpy()[:take]
+                        coll = np.empty((take, self.N), dtype=np.uint8)
+                        coll[:] = self.coll_buf.to_numpy()[:take]
+                        out.append((rows.reshape(-1, 2), coll.reshape(-1), s, 1))
                     s += take
                     continue
+            rec_lookup = set(rec_set)
+            block_rows = np.empty((len(rec_set), self.N, 2), dtype=np.float16) if rec_set else None
+            block_coll = np.empty((len(rec_set), self.N), dtype=np.uint8) if rec_set else None
             idx = 0
             for k in range(take):
                 self._tick_on_device()
-                if k in rec_set:
-                    k_record(self.frame_buf, idx, self._x, self._v, self._m, self.collided_dev)
+                if k in rec_lookup:
+                    k_record(self.frame_buf, self.coll_buf, idx,
+                             self._x, self._v, self._m, self.collided_dev)
                     ti.sync()
-                    out.append(self.frame_buf.to_numpy()[idx].copy())
+                    block_rows[idx] = self.frame_buf.to_numpy()[idx]
+                    block_coll[idx] = self.coll_buf.to_numpy()[idx]
                     idx += 1
+            if block_rows is not None:
+                out.append((block_rows.reshape(-1, 2), block_coll.reshape(-1), s, 1))
             s += take
         return out
 
@@ -607,11 +699,15 @@ def main() -> None:
                 gas.collided[collided_pairs[:, 0]] = True
                 gas.collided[collided_pairs[:, 1]] = True
                 # set some data for analysis
-                if step_num > EQU_STEPS and step_num % STATS_STRIDE == 0:
-                    data.append(np.stack([gas.x[:, 2], np.sum(gas.m*(gas.v ** 2) / 2, axis=1), gas.collided], axis=1).astype(np.float32))
+                if step_num > EQU_STEPS:
+                    rows = np.empty((N, 2), dtype=np.float16)
+                    rows[:, 0] = gas.x[:, 2]
+                    rows[:, 1] = np.sum(gas.m * (gas.v ** 2) / 2, axis=1)
+                    data.add(rows, gas.collided, step_num, 1)
                 step_num += 1
         else:
-            data.extend(gas.run_frame(n_sub, step_num))
+            for rows, coll, s0, stride in gas.run_frame(n_sub, step_num):
+                data.add(rows, coll, s0, stride)
             step_num += n_sub
 
         if step_num > STEPS:
@@ -622,19 +718,11 @@ def main() -> None:
     anim = FuncAnimation(fig, update, interval=1000/60, cache_frame_data=False)
     plt.show()
 
-    data = np.concatenate(data, axis=0)
-
-    h   = data[:, 0]
-    E_k = data[:, 1]
-    cld = data[:, 2]
-
-    H_min = np.quantile(h, q=0.05)
-    H_max = np.quantile(h, q=0.95)
+    H_min, H_max = data.height_range()
     Levels = np.linspace(start=H_min, stop=H_max, num=5)
     H_refs = 0.5 * (Levels[:-1] + Levels[1:])
-    E_k_refs = []
-    for i in range(len(Levels) - 1):
-        E_k_refs.append(E_k[np.logical_and(h > Levels[i], h < Levels[i + 1])].mean())
+    E_k_refs = data.layer_means(Levels)
+    h, E_k, cld = data.scatter_sample()
 
     plt.scatter(h[cld == 0], E_k[cld == 0], s=1.0)
     plt.scatter(h[cld > 0], E_k[cld > 0], s=3.0, c='green')
