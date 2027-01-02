@@ -103,6 +103,37 @@ class _Stats:
                 cnts += np.bincount(idx[ok], minlength=n_layers)
         return np.divide(sums, cnts, out=np.zeros(n_layers, dtype=np.float64), where=cnts > 0)
 
+    def height_profiles(self, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Профили по бинам: центры, числа частиц, числа столкнувшихся, средняя `E_k`.
+
+        Возвращает центры бинов, числа частиц, числа столкнувшихся частиц
+        и среднюю `E_k`. Накопление идёт чанками в `float64`, биты `collided`
+        распаковываются только для текущего чанка.
+        """
+        edges = np.asarray(edges, dtype=np.float64)
+        n_bins = len(edges) - 1
+        sums = np.zeros(n_bins, dtype=np.float64)
+        cnts = np.zeros(n_bins, dtype=np.float64)
+        colls = np.zeros(n_bins, dtype=np.float64)
+        chunk_size = 1_000_000
+        for rows, bits, _, _ in self._blocks:
+            for lo in range(0, len(rows), chunk_size):
+                chunk = rows[lo:lo + chunk_size]
+                h = chunk[:, 0].astype(np.float64)
+                ek = chunk[:, 1].astype(np.float64)
+                cld = np.unpackbits(
+                    bits[lo // 8:(lo + len(chunk) + 7) // 8], count=len(chunk)
+                ).astype(np.float64)
+                idx = np.searchsorted(edges, h, side="right") - 1
+                ok = (idx >= 0) & (idx < n_bins)
+                b = idx[ok]
+                cnts += np.bincount(b, minlength=n_bins)
+                colls += np.bincount(b, weights=cld[ok], minlength=n_bins)
+                sums += np.bincount(b, weights=ek[ok], minlength=n_bins)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        ek_mean = np.divide(sums, cnts, out=np.zeros(n_bins, dtype=np.float64), where=cnts > 0)
+        return centers, cnts, colls, ek_mean
+
     def collided_fraction(self) -> float:
         total = hits = 0
         for rows, bits, _, _ in self._blocks:
@@ -719,7 +750,8 @@ def main() -> None:
     plt.show()
 
     H_min, H_max = data.height_range()
-    Levels = np.linspace(start=H_min, stop=H_max, num=5)
+    H_max = min(H_max, 60)  # выше 60 мало частиц — усреднение вырождается
+    Levels = np.linspace(start=H_min, stop=H_max, num=5)  # 4 слоя
     H_refs = 0.5 * (Levels[:-1] + Levels[1:])
     E_k_refs = data.layer_means(Levels)
     h, E_k, cld = data.scatter_sample()
@@ -730,6 +762,28 @@ def main() -> None:
     plt.scatter(H_refs, E_k_refs, c='red', s=3.0)
     plt.xlabel("Height")
     plt.ylabel("Kinetic energy/Temperature")
+    plt.show()
+
+    # Отдельная фигура без облака точек: E_k(h), плотность частиц и столкновений
+    n_bins = 4
+    edges = np.linspace(0, 60, n_bins + 1)  # 4 бина до h=60, где статистики достаточно
+    centers, cnts, colls, ek_prof = data.height_profiles(edges)
+    bin_volume = NX * NY * (edges[1] - edges[0])
+    scale = (data.n_rows / N) * bin_volume
+    n_h = cnts / scale
+    n_coll_h = colls / scale
+
+    fig_p, axes = plt.subplots(3, 1, sharex=True, figsize=(8, 9))
+    axes[0].plot(centers, ek_prof, color='red', lw=2, marker='o')
+    axes[0].set_ylabel("E_k(h)")
+    axes[1].plot(centers, n_h, color='blue', lw=2, marker='o')
+    axes[1].set_ylabel("n(h) [1/volume]")
+    axes[2].plot(centers, n_coll_h, color='green', lw=2, marker='o')
+    axes[2].set_ylabel("n_coll(h) [1/volume]")
+    axes[2].set_xlabel("Height")
+    for ax in axes:
+        ax.grid(alpha=0.3)
+    fig_p.tight_layout()
     plt.show()
 
 
